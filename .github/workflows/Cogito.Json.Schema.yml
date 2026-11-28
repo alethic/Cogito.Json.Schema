@@ -2,6 +2,11 @@ name: Cogito.Json.Schema
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish this build to nuget.org, creating the GitHub release if one does not exist.
+        type: boolean
+        default: false
   push:
     branches:
     - main
@@ -18,22 +23,21 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      packages: read
     steps:
     - name: Checkout Source
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
     - name: Setup .NET 6.0
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 6.0.x
     - name: Setup .NET 8.0
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 8.0.x
     - name: Setup .NET 10.0
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 10.0.x
     - name: Install GitVersion
@@ -42,14 +46,6 @@ jobs:
         versionSpec: 6.x
     - name: Execute GitVersion
       uses: gittools/actions/gitversion/execute@v4
-      with:
-        useConfigFile: true
-    - name: Add NuGet Source (GitHub)
-      shell: pwsh
-      run: dotnet nuget add source $env:GITHUB_REPOS --name ${{ github.repository_owner }} --username USERNAME --password $env:GITHUB_TOKEN --store-password-in-clear-text
-      env:
-        GITHUB_REPOS: https://nuget.pkg.github.com/${{ github.repository_owner }}/index.json
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     - name: NuGet Restore
       run: dotnet restore Cogito.Json.Schema.slnx
     - name: Build
@@ -102,15 +98,15 @@ jobs:
     runs-on: ${{ fromJSON('{"win-x64":["windows-2022"],"linux-x64":["ubuntu-24.04"],"osx-arm64":["macos-15"]}')[matrix.sys] }}
     steps:
     - name: Setup .NET 6.0
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 6.0.x
     - name: Setup .NET 8.0
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 8.0.x
     - name: Setup .NET 10.0
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 10.0.x
     - name: Download Tests
@@ -137,13 +133,26 @@ jobs:
             $tst = $run
         }
 
-        # scan and process test assemblies
-        # under the MSTest SDK a .NET Framework suite builds as an .exe, not a .dll;
-        # a suite that is staged at neither is a staging gap and must fail
-        $dir = ".\tests\$tst\$tfm"
-        $tests = $(gi "$dir\$tst.dll" -ErrorAction SilentlyContinue)
-        if (-not $tests) { $tests = $(gi "$dir\$tst.exe" -ErrorAction SilentlyContinue) }
-        if (-not $tests) { throw "no test assembly staged for $tst at $tfm" }
+        # scan and process test assemblies; on .NET Framework the suite is an executable of its own
+        $tests = $(gi .\tests\$tst\$tfm\*.Tests.dll -ErrorAction SilentlyContinue)
+        $exe = $(gi .\tests\$tst\$tfm\*.Tests.exe -ErrorAction SilentlyContinue)
+        if (-not $tests -and -not $exe) { throw "no test assembly staged for $tst at $tfm" }
+        if (-not $tests -and $exe) {
+            $argl = @("--results-directory", (Join-Path $PWD "TestResults"), "--report-trx")
+            if ($qry -ne "" -and $qry -ne $null) {
+                $argl += @("--filter", $qry)
+                Add-Content $env:GITHUB_ENV "`nRET=TestResults--$tst-$qry--$tfm--$sys"
+            } else {
+                Add-Content $env:GITHUB_ENV "`nRET=TestResults--$tst--$tfm--$sys"
+            }
+
+            # the suite reads its test data relative to the working directory, so it runs from its own, as
+            # dotnet test runs a suite
+            Set-Location $exe[0].DirectoryName
+            & $exe[0].FullName @argl
+            exit $LASTEXITCODE
+        }
+
         if ($tests) {
             $argl = @(
                 "-f", $tfm,
@@ -182,24 +191,22 @@ jobs:
     needs:
     - test
     runs-on: ubuntu-24.04
+    # id-token lets the NuGet login step trade the job's OIDC token for a short-lived nuget.org API key.
+    # Naming any permission drops the others to none, so the release needs contents listed.
     permissions:
       contents: write
-      packages: write
+      id-token: write
+    env:
+      # Gates both the GitHub release and the nuget.org push: true for a tag build or a manual run that
+      # asks to publish.
+      PUBLISH: ${{ github.ref_type == 'tag' || inputs.publish == true }}
     steps:
     - name: Checkout Source
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
-    - name: Setup .NET 6.0
-      uses: actions/setup-dotnet@v5
-      with:
-        dotnet-version: 6.0.x
-    - name: Setup .NET 8.0
-      uses: actions/setup-dotnet@v5
-      with:
-        dotnet-version: 8.0.x
     - name: Setup .NET 10.0
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 10.0.x
     - name: Install GitVersion
@@ -209,34 +216,40 @@ jobs:
     - name: Execute GitVersion
       id: GitVersion
       uses: gittools/actions/gitversion/execute@v4
-      with:
-        useConfigFile: true
     - name: Download NuGet Packages
       uses: actions/download-artifact@v8
       with:
         name: nuget
         path: dist/nuget
+    # `commit` lets the action create the tag when it does not exist. When the release already exists
+    # (a tag build or a re-run) it is updated in place, keeping hand-written notes and replacing the
+    # packages.
     - name: Create Release
-      if: github.ref_type == 'tag'
+      if: env.PUBLISH == 'true'
       uses: ncipollo/release-action@v1
       with:
         tag: ${{ steps.GitVersion.outputs.semVer }}
+        commit: ${{ github.sha }}
         allowUpdates: true
         omitBodyDuringUpdate: true
         replacesArtifacts: true
         artifacts: dist/nuget/*.nupkg,dist/nuget/*.snupkg
-        makeLatest: true
+        prerelease: ${{ contains(steps.GitVersion.outputs.semVer, '-') }}
+        makeLatest: ${{ !contains(steps.GitVersion.outputs.semVer, '-') }}
         token: ${{ secrets.GITHUB_TOKEN }}
-    - name: Push NuGet (GitHub)
-      shell: pwsh
-      run: dotnet nuget push dist/nuget/*.nupkg --source $env:GITHUB_REPOS --api-key $env:GITHUB_TOKEN --skip-duplicate
-      env:
-        GITHUB_REPOS: https://nuget.pkg.github.com/${{ github.repository_owner }}/index.json
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    # Trusted publishing: no stored key. NUGET_USER is the nuget.org username, not an organization, that
+    # created the trusted publishing policy for this repository and workflow.
+    - name: NuGet Login
+      if: env.PUBLISH == 'true'
+      id: NuGetLogin
+      uses: NuGet/login@v1
+      with:
+        user: ${{ secrets.NUGET_USER }}
+    # --skip-duplicate makes pushing a version nuget.org already has a no-op.
     - name: Push NuGet
-      if: github.ref_type == 'tag'
+      if: env.PUBLISH == 'true'
       shell: pwsh
       run: dotnet nuget push dist/nuget/*.nupkg --source $env:NUGET_REPOS --api-key $env:NUGET_TOKEN --skip-duplicate
       env:
         NUGET_REPOS: https://api.nuget.org/v3/index.json
-        NUGET_TOKEN: ${{ secrets.NUGET_TOKEN }}
+        NUGET_TOKEN: ${{ steps.NuGetLogin.outputs.NUGET_API_KEY }}
