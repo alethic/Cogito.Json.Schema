@@ -7,6 +7,8 @@ patch-version-bump-message: '\+semver:\s?(patch)'
 tag-prefix: '[vV]?'
 branches:
   main:
+    mode: ContinuousDelivery
     regex: ^main$
     label: pre
     increment: Patch
+    is-release-branch: false
